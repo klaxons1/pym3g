@@ -86,3 +86,45 @@ per-object `update_property` handlers for every animatable property
 $ PYTHONPATH=. python pym3g/tests/test_runtime.py
 ```
 
+
+### OpenSM3D level wrapper and viewer
+---
+`pym3g.sm3d` wraps the binary formats used by
+[OpenSM3D](https://github.com/aldekotan/OpenSM3D) (Stalker Mobile 3D):
+
+* `pym3g.sm3d.objects.read_objects` parses the `objects` catalog
+  (model source, model/texture name, blend mode, m3g id, scale, ...).
+* `pym3g.sm3d.z1.read_z1` parses the custom `.z1` static mesh format used by
+  the game (`ResourceLoader.loadZ1Model`).
+* `pym3g.sm3d.level.read_level` parses `gamedata/levels/lN` and reproduces the
+  `mirrorLocationByZ()` coordinate flip the engine applies.
+* `pym3g.sm3d.scene.load_scene` combines everything — level, `.z1` meshes,
+  bundled `.m3g` files (`Lights.m3g`, `ForestDecors.m3g`, `pers.m3g`),
+  textures and indexed `.data/.pal` images — into a list of placements with
+  ready-to-upload geometry and 4×4 model matrices.
+
+An OpenGL viewer modelled after KEmulator's M3G look but with a **Blender-style
+fly / orbit camera** is included:
+
+```
+$ pip install -r requirements.txt
+$ python -m pym3g.sm3d.viewer external/OpenSM3D/SM3D/res 0
+```
+
+Controls:
+
+| Input | Action |
+| --- | --- |
+| Left mouse drag | orbit around focus |
+| Middle mouse drag | pan |
+| Right mouse drag / wheel | zoom |
+| `W`/`A`/`S`/`D` | fly forward/left/back/right |
+| `Space` / `Shift` | fly up / down |
+| `F` | frame whole scene |
+| `G` | toggle grid |
+| `B` | toggle bounding boxes |
+| `L` | toggle light widgets |
+| `1`/`2`/`3` | solid / wireframe / textured-wire overlay |
+
+Pass `--no-background`, `--no-meshes`, `--no-activable`, `--no-bots` or
+`--no-lights` to hide individual object categories.

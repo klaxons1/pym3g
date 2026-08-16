@@ -119,7 +119,16 @@ def deref_from_file(this: object, attr_name: str, attr_type: type, idx: int, obj
             else:
                 ref = objects[ix - 1]
             if not isinstance(ref, attr_type):
-                raise TypeError("Expected {}, got {} in object {}".format(attr_type.__name__, type(ref).__name__, ix))
+                # An ExternalReference can stand in for any object type until
+                # the referenced file is loaded via
+                # ``M3GFile.resolve_external_references``. Leave the attribute
+                # as the ExternalReference rather than raising so the rest of
+                # the file can still be parsed.
+                from pym3g.objects.external_reference import ExternalReference
+                if isinstance(ref, ExternalReference):
+                    pass
+                else:
+                    raise TypeError("Expected {}, got {} in object {}".format(attr_type.__name__, type(ref).__name__, ix))
             if isinstance(val, list):
                 val.append(ref)
             else:
