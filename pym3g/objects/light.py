@@ -74,3 +74,17 @@ class Light(Node):
             self.spot_exponent
         ))
 
+    # -- animation (mirrors javax.microedition.m3g.Light) -------------------
+    def update_property(self, property_id, values):
+        from pym3g.objects.animation_track import AnimationTrack
+        if property_id == AnimationTrack.COLOR:
+            self.color.rgb = [max(0, min(255, round(v * 255))) for v in values[:3]]
+        elif property_id == AnimationTrack.INTENSITY:
+            self.intensity = values[0]
+        elif property_id == AnimationTrack.SPOT_ANGLE:
+            self.spot_angle = values[0]
+        elif property_id == AnimationTrack.SPOT_EXPONENT:
+            self.spot_exponent = values[0]
+        else:
+            super().update_property(property_id, values)
+

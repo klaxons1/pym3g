@@ -92,3 +92,18 @@ class Background(Object3D):
                 self.color_clear_enabled,
             )
         )
+
+    # -- animation (mirrors javax.microedition.m3g.Background) ------------
+    def update_property(self, property_id, values):
+        from pym3g.objects.animation_track import AnimationTrack
+        if property_id == AnimationTrack.COLOR:
+            rgb = [max(0, min(255, round(v * 255))) for v in values[:3]]
+            a = round(values[3] * 255) if len(values) >= 4 else self.background_color.a
+            self.background_color = Color(rgb + [max(0, min(255, a))])
+        elif property_id == AnimationTrack.CROP:
+            if len(values) >= 4:
+                self.crop_x, self.crop_y, self.crop_width, self.crop_height = [int(v) for v in values[:4]]
+            else:
+                self.crop_x, self.crop_y = [int(v) for v in values[:2]]
+        else:
+            super().update_property(property_id, values)

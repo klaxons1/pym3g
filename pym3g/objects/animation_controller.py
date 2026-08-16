@@ -46,6 +46,61 @@ class AnimationController(Object3D):
     def update_ref(self, objects):
         super().update_ref(objects)
 
+    # -- controller API (mirrors javax.microedition.m3g.AnimationController) --
+    def set_active_interval(self, start, end):
+        if start > end:
+            raise ValueError("Active interval start must be <= end")
+        self.active_interval_start = start
+        self.active_interval_end = end
+
+    def get_active_interval_start(self):
+        return self.active_interval_start
+
+    def get_active_interval_end(self):
+        return self.active_interval_end
+
+    def set_speed(self, speed, world_time):
+        self.reference_sequence_time = self.get_position(world_time)
+        self.reference_world_time = world_time
+        self.speed = speed
+
+    def get_speed(self):
+        return self.speed
+
+    def set_position(self, sequence_time, world_time):
+        self.reference_sequence_time = sequence_time
+        self.reference_world_time = world_time
+
+    def get_position(self, world_time):
+        return self.reference_sequence_time + self.speed * (world_time - self.reference_world_time)
+
+    def get_ref_world_time(self):
+        return self.reference_world_time
+
+    def set_weight(self, weight):
+        if weight < 0.0:
+            raise ValueError("Weight must be non-negative")
+        self.weight = weight
+
+    def get_weight(self):
+        return self.weight
+
+    def is_active(self, world_time):
+        return (self.active_interval_start == self.active_interval_end
+                or self.active_interval_start <= world_time < self.active_interval_end)
+
+    def time_to_activation(self, world_time):
+        if world_time < self.active_interval_start:
+            return self.active_interval_start - world_time
+        if world_time >= self.active_interval_end:
+            return 2 ** 31 - 1
+        return 0
+
+    def time_to_deactivation(self, world_time):
+        if world_time < self.active_interval_end:
+            return self.active_interval_end - world_time
+        return 2 ** 31 - 1
+
     def write(self, writer):
         super().write(writer)
         writer.write(

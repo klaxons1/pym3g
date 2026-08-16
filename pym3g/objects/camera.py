@@ -66,3 +66,15 @@ class Camera(Node):
                 self.aspect_ratio,
                 self.near,
                 self.far))
+
+    # -- animation (mirrors javax.microedition.m3g.Camera) -----------------
+    def update_property(self, property_id, values):
+        from pym3g.objects.animation_track import AnimationTrack
+        if property_id == AnimationTrack.FAR_DISTANCE:
+            self.far = values[0]
+        elif property_id == AnimationTrack.FIELD_OF_VIEW:
+            self.fovy = values[0]
+        elif property_id == AnimationTrack.NEAR_DISTANCE:
+            self.near = values[0]
+        else:
+            super().update_property(property_id, values)

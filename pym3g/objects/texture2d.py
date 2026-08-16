@@ -89,3 +89,11 @@ class Texture2D(Transformable):
             self.level_filter,
             self.image_filter
         ))
+
+    # -- animation (mirrors javax.microedition.m3g.Texture2D) ------------
+    def update_property(self, property_id, values):
+        from pym3g.objects.animation_track import AnimationTrack
+        if property_id == AnimationTrack.COLOR:
+            self.blend_color.rgb = [max(0, min(255, round(v * 255))) for v in values[:3]]
+        else:
+            super().update_property(property_id, values)

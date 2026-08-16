@@ -59,7 +59,75 @@ class M3GFile:
 
         sections_lens = [*[len(s.objects) for s in self.sections]]
         self.log.info("Read sections with lenghts: "+ str(sections_lens) + " - " + str(sum(sections_lens)) + " objects total.")
+        self.build_scene_graph()
         return self.sections, self.objects
+
+    def read_bytes(self, data):
+        """Read an M3G document from a ``bytes`` / ``bytearray`` object."""
+        self.file = BytesIO(bytes(data))
+        self.version = self._verify_signature()
+        if self.version == _BAD_SIG:
+            self.log.error("Invalid M3G data")
+            return [], []
+        self.read_sections()
+        self.build_scene_graph()
+        return self.sections, self.objects
+
+    def build_scene_graph(self):
+        """
+        Wire up parent pointers for every Node that is the child of a Group, so
+        that ``Node.getTransformTo`` / ``getRoot`` / ``getDepth`` work. Safe to
+        call multiple times.
+        """
+        from pym3g.objects.group import Group
+        for obj in self.objects:
+            if isinstance(obj, Group):
+                for child in obj.children:
+                    child.parent = obj
+
+    def resolve_external_references(self, base_dir=""):
+        """
+        Load the files pointed to by every ExternalReference object, resolve
+        their internal references and attach them as ``ref.resolved_objects``.
+
+        Mirrors KEmulator's behaviour of following the URI stored in an
+        ExternalReference (object type 255). Returns a dict mapping each
+        ExternalReference to the list of objects loaded from its file. Missing
+        files are logged and skipped.
+        """
+        import os
+        resolved = {}
+        for ref in self.objects:
+            if isinstance(ref, ExternalReference) and getattr(ref, "uri", None):
+                path = ref.uri if not base_dir else os.path.join(base_dir, ref.uri)
+                try:
+                    sub = M3GFile(path, log_level=self.log.level)
+                    for o in sub.objects:
+                        o.update_ref(sub.objects)
+                    ref.resolved_objects = sub.objects
+                    ref.resolved_file = sub
+                    resolved[ref] = sub.objects
+                    self.log.info("Resolved external reference %r (%d objects)",
+                                  ref.uri, len(sub.objects))
+                except OSError as e:
+                    self.log.error("Could not resolve external reference %r: %s", ref.uri, e)
+        return resolved
+
+    def animate(self, world_time):
+        """
+        Evaluate the animation tracks attached to every object in the file at
+        the given world time (mirrors calling ``Object3D.animate`` on each
+        object, e.g. as ``Graphics3D`` does when rendering a world).
+
+        Returns the smallest time (in sequence-time units) until any track must
+        be re-sampled, or ``2**31 - 1`` if the whole scene is static.
+        """
+        next_sample = 2 ** 31 - 1
+        for obj in self.objects:
+            tracks = getattr(obj, "animation_tracks", None)
+            if tracks:
+                next_sample = min(next_sample, obj.animate(world_time))
+        return next_sample
 
     def _verify_signature(self):
         """Verify header bytes to make sure this is a valid m3g file"""

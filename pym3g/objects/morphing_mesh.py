@@ -89,4 +89,12 @@ class MorphingMesh(Mesh):
                     self.initial_weights[i]
                 )
             )
+
+    # -- animation (mirrors javax.microedition.m3g.MorphingMesh) ----------
+    def update_property(self, property_id, values):
+        from pym3g.objects.animation_track import AnimationTrack
+        if property_id == AnimationTrack.MORPH_WEIGHTS:
+            self.initial_weights = [float(v) for v in values]
+        else:
+            super().update_property(property_id, values)
       

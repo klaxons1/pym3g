@@ -86,4 +86,15 @@ class Sprite(Node):
             )
         )
 
+    # -- animation (mirrors javax.microedition.m3g.Sprite3D) --------------
+    def update_property(self, property_id, values):
+        from pym3g.objects.animation_track import AnimationTrack
+        if property_id == AnimationTrack.CROP:
+            if len(values) >= 4:
+                self.crop_x, self.crop_y, self.crop_width, self.crop_height = [int(v) for v in values[:4]]
+            else:
+                self.crop_x, self.crop_y = [int(v) for v in values[:2]]
+        else:
+            super().update_property(property_id, values)
+
     

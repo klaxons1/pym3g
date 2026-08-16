@@ -55,3 +55,21 @@ class Material(Object3D):
         writer.write(pack("<3B", *self.emissive_color.to_list(3)))
         writer.write(pack("<3B", *self.specular_color.to_list(3)))
         writer.write(pack("<f?", self.shininess, self.vertex_color_tracking_enabled))
+
+    # -- animation (mirrors javax.microedition.m3g.Material) ----------------
+    def update_property(self, property_id, values):
+        from pym3g.objects.animation_track import AnimationTrack
+        if property_id == AnimationTrack.AMBIENT_COLOR:
+            self.ambient_color.rgb = [max(0, min(255, round(v * 255))) for v in values[:3]]
+        elif property_id == AnimationTrack.DIFFUSE_COLOR:
+            rgb = [max(0, min(255, round(v * 255))) for v in values[:3]]
+            a = round(values[3] * 255) if len(values) >= 4 else self.diffuse_color.a
+            self.diffuse_color = Color(rgb + [max(0, min(255, a))])
+        elif property_id == AnimationTrack.EMISSIVE_COLOR:
+            self.emissive_color.rgb = [max(0, min(255, round(v * 255))) for v in values[:3]]
+        elif property_id == AnimationTrack.SPECULAR_COLOR:
+            self.specular_color.rgb = [max(0, min(255, round(v * 255))) for v in values[:3]]
+        elif property_id == AnimationTrack.SHININESS:
+            self.shininess = values[0]
+        else:
+            super().update_property(property_id, values)

@@ -119,6 +119,16 @@ class VertexBuffer(Object3D):
                 writer.write(pack("<3f", *self.tex_coord_bias[i]))
                 writer.write(pack("<f", self.tex_coord_scale[i]))
 
+    # -- animation (mirrors javax.microedition.m3g.VertexBuffer) ------------
+    def update_property(self, property_id, values):
+        from pym3g.objects.animation_track import AnimationTrack
+        if property_id == AnimationTrack.ALPHA:
+            self.default_color.a = max(0, min(255, round(values[0] * 255)))
+        elif property_id == AnimationTrack.COLOR:
+            self.default_color.rgb = [max(0, min(255, round(v * 255))) for v in values[:3]]
+        else:
+            super().update_property(property_id, values)
+
     # def get_colors(self):
     #     """
     #     Gets the current color array, or null if per-vertex colors are not set.

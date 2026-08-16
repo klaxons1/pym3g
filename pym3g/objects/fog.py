@@ -56,3 +56,17 @@ class Fog(Object3D):
             writer.write(pack("<2f", self.near, self.far))
         else:
             raise(ValueError("{}.write() unexpected mode {}".format(type(self).__name__, self.mode)))
+
+    # -- animation (mirrors javax.microedition.m3g.Fog) --------------------
+    def update_property(self, property_id, values):
+        from pym3g.objects.animation_track import AnimationTrack
+        if property_id == AnimationTrack.COLOR:
+            self.color.rgb = [max(0, min(255, round(v * 255))) for v in values[:3]]
+        elif property_id == AnimationTrack.DENSITY:
+            self.density = values[0]
+        elif property_id == AnimationTrack.FAR_DISTANCE:
+            self.far = values[0]
+        elif property_id == AnimationTrack.NEAR_DISTANCE:
+            self.near = values[0]
+        else:
+            super().update_property(property_id, values)

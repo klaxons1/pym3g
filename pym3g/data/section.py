@@ -169,6 +169,16 @@ class Section:
             if obj is None and bytes_unread > 0:
                 self.log_error("%d bytes left unread", bytes_unread)
         return obj
+
+    def parse_external_ref(self, ext_ref):
+        """
+        Finalise an ExternalReference object. The URI is already decoded by
+        ``ExternalReference.read``; KEmulator would recursively load the
+        referenced file here, but pym3g stays a pure parser and simply returns
+        the object. Use ``M3GFile.resolve_external_references`` for recursive
+        loading.
+        """
+        return ext_ref
             
     def updateFields(self):
         objects_writer = BytesIO()
