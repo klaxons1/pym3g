@@ -54,6 +54,8 @@ from pym3g.sm3d.scene import (
     Scene,
     SceneLight,
     load_scene,
+    placement_world_matrix,
+    update_m3g_animations,
 )
 from pym3g.sm3d.textures import load_texture
 
@@ -66,9 +68,10 @@ VS = """#version 120
 varying vec3 v_normal;
 varying vec2 v_uv;
 varying vec3 v_world;
+uniform vec2 u_uv_offset = vec2(0.0, 0.0);
 void main() {
     v_normal = normalize(gl_NormalMatrix * gl_Normal);
-    v_uv = gl_MultiTexCoord0.xy;
+    v_uv = gl_MultiTexCoord0.xy + u_uv_offset;
     vec4 wp = gl_ModelViewMatrix * gl_Vertex;
     v_world = wp.xyz;
     gl_Position = ftransform();
@@ -138,7 +141,7 @@ void main() {
 # ---------------------------------------------------------------------------
 
 class GPUMesh:
-    def __init__(self, mesh: RenderMesh):
+    def __init__(self, mesh: RenderMesh, dynamic: bool = False):
         _require_gl()
         self.positions = mesh.positions.astype(np.float32)
         self.normals = mesh.normals.astype(np.float32)
@@ -148,18 +151,34 @@ class GPUMesh:
         self.vbo_pos = 0
         self.vbo_nrm = 0
         self.vbo_uv = 0
-        self._upload()
+        self._dynamic = dynamic
+        self._upload(GL.GL_DYNAMIC_DRAW if dynamic else GL.GL_STATIC_DRAW)
 
-    def _upload(self):
+    def _upload(self, usage=None):
+        if usage is None:
+            usage = GL.GL_STATIC_DRAW
+        self._usage = usage
         self.vbo_pos = GL.glGenBuffers(1)
         GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self.vbo_pos)
-        GL.glBufferData(GL.GL_ARRAY_BUFFER, self.positions.nbytes, self.positions, GL.GL_STATIC_DRAW)
+        GL.glBufferData(GL.GL_ARRAY_BUFFER, self.positions.nbytes, self.positions, usage)
         self.vbo_nrm = GL.glGenBuffers(1)
         GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self.vbo_nrm)
-        GL.glBufferData(GL.GL_ARRAY_BUFFER, self.normals.nbytes, self.normals, GL.GL_STATIC_DRAW)
+        GL.glBufferData(GL.GL_ARRAY_BUFFER, self.normals.nbytes, self.normals, usage)
         self.vbo_uv = GL.glGenBuffers(1)
         GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self.vbo_uv)
         GL.glBufferData(GL.GL_ARRAY_BUFFER, self.uvs.nbytes, self.uvs, GL.GL_STATIC_DRAW)
+        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
+
+    def update_positions(self, positions):
+        """Replace the position VBO data (used for animated meshes)."""
+        if positions.shape != self.positions.shape:
+            self.positions = positions.astype(np.float32)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self.vbo_pos)
+            GL.glBufferData(GL.GL_ARRAY_BUFFER, self.positions.nbytes, self.positions, self._usage)
+        else:
+            np.copyto(self.positions, positions)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self.vbo_pos)
+            GL.glBufferSubData(GL.GL_ARRAY_BUFFER, 0, self.positions.nbytes, self.positions)
         GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
 
     def draw(self, program, sub):
@@ -351,8 +370,12 @@ def _perspective(fov, aspect, near, far):
 # ---------------------------------------------------------------------------
 
 class Viewer:
-    def __init__(self, scene: Scene, title: str = "pym3g SM3D viewer"):
+    def __init__(self, scene: Scene, title: str = "pym3g SM3D viewer",
+                 res_dir: str = "", level_id: int = 0, load_flags=None):
         self.scene = scene
+        self.res_dir = res_dir
+        self.level_id = level_id
+        self.load_flags = load_flags or {}
         _require_gl()
         pygame.init()
         pygame.display.set_mode((1280, 800), pygame.OPENGL | pygame.DOUBLEBUF | pygame.RESIZABLE)
@@ -361,7 +384,8 @@ class Viewer:
         self.program = self._compile_program(VS, FS)
         self.gpu_meshes: Dict[str, GPUMesh] = {}
         for key, rm in scene.meshes.items():
-            self.gpu_meshes[key] = GPUMesh(rm)
+            animated = rm.source_node is not None
+            self.gpu_meshes[key] = GPUMesh(rm, dynamic=animated)
         self.textures = TextureCache(scene.assets_dir)
         self.camera = FlyCamera()
         mins, maxs = scene.bounds()
@@ -371,6 +395,8 @@ class Viewer:
         self.show_lights = True
         self.wireframe = False
         self.textured_wire = False
+        self.animate = True
+        self.anim_time = 0
         self.font = pygame.font.SysFont("monospace", 14)
         self._compile_line_resources()
 
@@ -431,6 +457,14 @@ class Viewer:
                     elif event.key == pygame.K_3:
                         self.wireframe = False
                         self.textured_wire = True
+                    elif event.key == pygame.K_p:
+                        self.animate = not self.animate
+                    elif event.key == pygame.K_r:
+                        self.anim_time = 0
+                    elif event.key in (pygame.K_LEFT, pygame.K_RIGHT):
+                        self._switch_level(
+                            self.level_id + (1 if event.key == pygame.K_RIGHT else -1)
+                        )
                 elif event.type == pygame.KEYUP:
                     self.camera._keys.discard(event.key)
                 elif event.type == pygame.MOUSEBUTTONDOWN:
@@ -457,7 +491,11 @@ class Viewer:
                 elif event.type == pygame.VIDEORESIZE:
                     GL.glViewport(0, 0, event.w, event.h)
             self.camera.fly(dt)
+            if self.animate:
+                self.anim_time += int(dt * 1000)
+                self.update_animations()
             self.render()
+            self._draw_hud()
             pygame.display.flip()
         pygame.quit()
 
@@ -488,10 +526,107 @@ class Viewer:
 
         self._draw_scene(view, proj)
 
+    def _switch_level(self, new_level: int):
+        if not self.res_dir:
+            return
+        path = os.path.join(self.res_dir, "gamedata", "levels", f"l{new_level}")
+        if not os.path.exists(path):
+            return
+        self.level_id = new_level
+        new_scene = load_scene(self.res_dir, new_level, **self.load_flags)
+        self.scene = new_scene
+        self.gpu_meshes.clear()
+        for key, rm in new_scene.meshes.items():
+            self.gpu_meshes[key] = GPUMesh(
+                rm, dynamic=rm.source_node is not None,
+            )
+        self.textures = TextureCache(new_scene.assets_dir)
+        mins, maxs = new_scene.bounds()
+        self.camera.frame(mins, maxs)
+        self.anim_time = 0
+        pygame.display.set_caption(f"pym3g SM3D - l{new_level}")
+
+    def update_animations(self):
+        update_m3g_animations(self.scene, self.anim_time)
+        for key, rm in self.scene.meshes.items():
+            if rm.source_node is not None:
+                gpu = self.gpu_meshes.get(key)
+                if gpu is not None:
+                    gpu.update_positions(rm.positions)
+
+    def _draw_hud(self):
+        w, h = pygame.display.get_surface().get_size()
+        lines = [
+            f"pym3g SM3D viewer   [F]rame [G]rid [B]ounds [L]ights "
+            f"[P]lay/Pause [R]eset anim",
+            f"placements: {len(self.scene.placements)}   "
+            f"meshes: {len(self.scene.meshes)}   "
+            f"lights: {len(self.scene.lights)}   "
+            f"anim: {'on' if self.animate else 'off'} t={self.anim_time}",
+            "WASD fly, LMB orbit, MMB pan, RMB/wheel zoom",
+        ]
+        y = 8
+        GL.glUseProgram(0)
+        GL.glMatrixMode(GL.GL_PROJECTION)
+        GL.glPushMatrix()
+        GL.glLoadIdentity()
+        GL.glOrtho(0, w, h, 0, -1, 1)
+        GL.glMatrixMode(GL.GL_MODELVIEW)
+        GL.glPushMatrix()
+        GL.glLoadIdentity()
+        GL.glDisable(GL.GL_DEPTH_TEST)
+        GL.glDisable(GL.GL_CULL_FACE)
+        GL.glEnable(GL.GL_BLEND)
+        GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
+        for line in lines:
+            surf = self.font.render(line, True, (230, 230, 230), (10, 10, 14, 200))
+            data = pygame.image.tobytes(surf, "RGBA", True)
+            tex = self._hud_texture(data, surf.get_width(), surf.get_height())
+            self._blit_hud_texture(tex, 8, y, surf.get_width(), surf.get_height())
+            GL.glDeleteTextures(1, [tex])
+            y += surf.get_height() + 2
+        GL.glEnable(GL.GL_DEPTH_TEST)
+        GL.glMatrixMode(GL.GL_PROJECTION)
+        GL.glPopMatrix()
+        GL.glMatrixMode(GL.GL_MODELVIEW)
+        GL.glPopMatrix()
+
+    def _hud_texture(self, data, w, h):
+        tex = GL.glGenTextures(1)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, tex)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_NEAREST)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_NEAREST)
+        GL.glTexImage2D(
+            GL.GL_TEXTURE_2D, 0, GL.GL_RGBA, w, h, 0,
+            GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, data,
+        )
+        return tex
+
+    def _blit_hud_texture(self, tex, x, y, w, h):
+        GL.glEnable(GL.GL_TEXTURE_2D)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, tex)
+        GL.glColor4f(1, 1, 1, 1)
+        GL.glBegin(GL.GL_TRIANGLE_STRIP)
+        for (u, v, px, py) in (
+            (0, 1, x, y),
+            (1, 1, x + w, y),
+            (0, 0, x, y + h),
+            (1, 0, x + w, y + h),
+        ):
+            GL.glTexCoord2f(u, v)
+            GL.glVertex2f(px, py)
+        GL.glEnd()
+        GL.glDisable(GL.GL_TEXTURE_2D)
+
     def _texture_alias(self, name):
         if name in ("texobj1.png", "texobj2.png"):
             return name[:-4] + ".data"
         return name
+
+    def _uv_offset(self, u, v):
+        loc = GL.glGetUniformLocation(self.program, "u_uv_offset")
+        if loc >= 0:
+            GL.glUniform2f(loc, u, v)
 
     def _set_lights(self, view):
         lights = self.scene.lights[:8]
@@ -540,9 +675,22 @@ class Viewer:
             rm = self.scene.meshes.get(p.mesh_key)
             if gpu is None or rm is None:
                 continue
+            # Billboard sprites: replace rotation with camera-facing basis.
+            world = placement_world_matrix(p, rm).copy()
+            if p.mesh_key.startswith("sprite:"):
+                # Camera right/up in world space.
+                right = view[0, :3]
+                up = view[1, :3]
+                fwd = view[2, :3]
+                pos = world[:3, 3]
+                size = max(p.sprite_size[0], 0.25)
+                world[:3, 0] = right * size
+                world[:3, 1] = up * size
+                world[:3, 2] = -fwd * size
+                world[:3, 3] = pos
             GL.glPushMatrix()
-            GL.glMultMatrixf(p.matrix.T.astype(np.float32))
-            mat = view @ p.matrix
+            GL.glMultMatrixf(world.T.astype(np.float32))
+            mat = view @ world
             for sub in gpu.submeshes:
                 m = sub.material
                 trans = self._material_transparent(m)
@@ -576,6 +724,14 @@ class Viewer:
                     GL.glBindTexture(GL.GL_TEXTURE_2D, tex)
                     GL.glUniform1i(loc_tex, 0)
                     GL.glUniform1i(loc_has, 1)
+                    # Sprite frame animation (sfire1.png strip): the game uses
+                    # 5 frames at 200ms each, staggered by p.anim_time_offset.
+                    if p.anim_kind == "sprite_fire":
+                        period = (self.anim_time + p.anim_time_offset) % 1000
+                        frame = min(4, period // 200)
+                        self._uv_offset(frame / 5.0, 0.0)
+                    else:
+                        self._uv_offset(0.0, 0.0)
                 else:
                     GL.glUniform1i(loc_has, 0)
                 GL.glUniform1i(loc_unlit, 1 if m.unlit else 0)
@@ -722,7 +878,12 @@ void main() { gl_FragColor = gl_Color; }
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="OpenSM3D level viewer")
-    ap.add_argument("res_dir", nargs="?", help="Path to the SM3D res/ folder")
+    ap.add_argument(
+        "res_dir", nargs="?", default=None,
+        help="Path to the SM3D res/ folder. If omitted, a folder selection "
+             "dialog opens (if tkinter is available), otherwise a bundled "
+             "external/OpenSM3D checkout is used.",
+    )
     ap.add_argument("level_id", nargs="?", type=int, default=0, help="Level number (lN)")
     ap.add_argument("--no-background", action="store_true")
     ap.add_argument("--no-meshes", action="store_true")
@@ -731,14 +892,37 @@ def main(argv=None):
     ap.add_argument("--no-lights", action="store_true")
     args = ap.parse_args(argv)
 
-    if args.res_dir is None:
+    res_dir = args.res_dir
+    if res_dir is None:
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+            root = tk.Tk()
+            root.withdraw()
+            chosen = filedialog.askdirectory(
+                title="Select OpenSM3D res/ folder",
+            )
+            root.destroy()
+            if chosen:
+                res_dir = chosen
+        except Exception as exc:  # noqa: BLE001
+            print(f"Folder dialog unavailable ({exc}); falling back to default.")
+
+    if res_dir is None:
         here = os.path.dirname(os.path.abspath(__file__))
-        candidate = os.path.join(here, "..", "..", "external", "OpenSM3D", "SM3D", "res")
-        args.res_dir = os.path.abspath(candidate)
-        print(f"No res_dir provided, defaulting to {args.res_dir}")
+        res_dir = os.path.abspath(os.path.join(here, "..", "..", "external", "OpenSM3D", "SM3D", "res"))
+        print(f"No res_dir provided, defaulting to {res_dir}")
+
+    if not os.path.isdir(res_dir):
+        print(
+            f"res directory not found: {res_dir}\n"
+            "Pass the path as the first argument or choose it in the dialog.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     scene = load_scene(
-        args.res_dir,
+        res_dir,
         args.level_id,
         include_background=not args.no_background,
         include_meshes=not args.no_meshes,
@@ -746,7 +930,17 @@ def main(argv=None):
         include_bots=not args.no_bots,
         include_lights=not args.no_lights,
     )
-    viewer = Viewer(scene, title=f"pym3g SM3D - l{args.level_id}")
+    viewer = Viewer(
+        scene, title=f"pym3g SM3D - l{args.level_id} - {res_dir}",
+        res_dir=res_dir, level_id=args.level_id,
+        load_flags={
+            "include_background": not args.no_background,
+            "include_meshes": not args.no_meshes,
+            "include_activable": not args.no_activable,
+            "include_bots": not args.no_bots,
+            "include_lights": not args.no_lights,
+        },
+    )
     viewer.run()
 
 

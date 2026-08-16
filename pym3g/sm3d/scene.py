@@ -73,6 +73,14 @@ class RenderMesh:
     uvs: np.ndarray
     submeshes: List[RenderSubmesh]
     source: str = ""             # "z1:<file>" or "m3g:<file>"
+    # For animated M3G meshes (e.g. pers.m3g characters): the original pym3g
+    # Mesh object whose animation tracks can be sampled each frame.
+    source_node: object = None
+    bind_positions: np.ndarray = None
+    bind_normals: np.ndarray = None
+    # The skinned bone palette for the parent Group, if any (pers body parts
+    # are skinned to bones inside the same World).
+    bones: list = field(default_factory=list)
 
 
 @dataclass
@@ -84,6 +92,17 @@ class Placement:
     room: int = -1
     name: str = ""
     layer: int = 0               # M3G Appearance layer for ordering
+    # Animation: either an M3GFile whose .animate(time) should be called, or a
+    # sprite frame driver ("fire"). ``anim_time_offset`` lets different sprite
+    # instances stagger their loops (the game adds i*300 ms).
+    anim_kind: str = ""          # "m3g" | "sprite_fire" | ""
+    anim_m3g: object = None
+    anim_mesh_key_prefix: str = ""
+    anim_time_offset: int = 0
+    # Outer level transform (T * Ry * scale) for animated M3G placements.
+    outer_matrix: np.ndarray = field(default_factory=lambda: np.eye(4))
+    # Sprite billboard size in world units (filled for sprite placements).
+    sprite_size: Tuple[float, float] = (0.0, 0.0)
 
 
 @dataclass
@@ -337,6 +356,32 @@ def _m3g_material_for(appearance, texture_name: Optional[str] = None) -> Materia
     return mat
 
 
+def _make_sprite_mesh(texture_name: str) -> RenderMesh:
+    """Build a unit camera-facing quad for a Sprite3D."""
+    # Quad in XY plane, centered, size 1x1. Billboarding aligns +Z to camera.
+    positions = np.array([
+        [-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.5, 0.5, 0.0],
+        [-0.5, -0.5, 0.0], [0.5, 0.5, 0.0], [-0.5, 0.5, 0.0],
+    ], dtype=np.float32)
+    normals = np.zeros_like(positions)
+    normals[:, 2] = 1.0
+    uvs = np.array([
+        [0, 0], [1, 0], [1, 1],
+        [0, 0], [1, 1], [0, 1],
+    ], dtype=np.float32)
+    mat = MaterialInfo(
+        texture=texture_name,
+        unlit=True,
+        alpha_test=0.5,
+        blending=64,   # ALPHA
+        double_sided=True,
+    )
+    return RenderMesh(
+        positions=positions, normals=normals, uvs=uvs,
+        submeshes=[RenderSubmesh(0, 6, mat)], source=f"sprite:{texture_name}",
+    )
+
+
 def _collect_world_meshes(world: World, m3g_label: str):
     """Return ``[(RenderMesh, matrix, layer), ...]`` for every Mesh child.
 
@@ -354,6 +399,70 @@ def _collect_world_meshes(world: World, m3g_label: str):
             entries.append(entry)
         mesh_index += 1
     return entries
+
+
+def update_m3g_animations(scene: "Scene", time_ms: int) -> None:
+    """Sample M3G keyframe animations and refresh affected RenderMeshes.
+
+    ``time_ms`` is the M3G "world time" in milliseconds; the game feeds it to
+    ``World.animate`` / ``Group.animate``. We animate each M3G file at most
+    once per frame. For character groups (pers.m3g) we rebuild the merged
+    vertex buffer by transforming each body part's bind-pose vertices by its
+    animated node matrix - this is the non-skinned equivalent of
+    ``SkinnedMesh.getSkinnedVertices`` and matches how the parts are parented.
+    """
+    files = {}
+    for p in scene.placements:
+        if p.anim_kind == "m3g" and p.anim_m3g is not None:
+            files.setdefault(id(p.anim_m3g), p.anim_m3g)
+    for m3g in files.values():
+        m3g.animate(time_ms)
+
+    for key, rm in scene.meshes.items():
+        if rm.source_node is None or rm.bind_positions is None:
+            continue
+        node = rm.source_node
+        # A Group source means a merged character: rebuild positions by
+        # transforming each part's slice with its current node matrix.
+        if isinstance(node, Group):
+            parts = [c for c in node.children if isinstance(c, Mesh)]
+            if parts and len(rm.submeshes) >= len(parts):
+                cursor = 0
+                out = rm.positions
+                for part in parts:
+                    entry = _collect_one_mesh(
+                        part, _node_matrix(part), rm.source, 0
+                    )
+                    if entry is None:
+                        continue
+                    part_verts = entry[0].positions
+                    m = _node_matrix(part)
+                    rot = m[:3, :3]
+                    trans = m[:3, 3]
+                    transformed = part_verts @ rot.T + trans
+                    end = cursor + transformed.shape[0]
+                    out[cursor:end] = transformed
+                    cursor = end
+            continue
+        # A single animated Mesh node - refresh its bind vertices by the
+        # animated local transform.
+        m = _node_matrix(node)
+        rot = m[:3, :3]
+        trans = m[:3, 3]
+        rm.positions = rm.bind_positions @ rot.T + trans
+
+
+def placement_world_matrix(p: Placement, rm: RenderMesh) -> np.ndarray:
+    """Return the placement's current world matrix.
+
+    The placement already bakes the M3G node's *bind* transform into
+    ``p.matrix``; per-frame animation only changes that local transform, so we
+    recompute the node matrix and multiply by the outer placement transform
+    (the level's T * Ry * scale part that stays fixed).
+    """
+    if rm is not None and rm.source_node is not None:
+        return p.outer_matrix @ _node_matrix(rm.source_node)
+    return p.matrix
 
 
 def _collect_one_mesh(node: Mesh, world_mat, m3g_label: str, mesh_index: int):
@@ -418,6 +527,9 @@ def _collect_one_mesh(node: Mesh, world_mat, m3g_label: str, mesh_index: int):
         uvs=np.concatenate(all_uv).astype(np.float32),
         submeshes=[RenderSubmesh(s, c, m) for (s, c, m, _layer) in render_subs],
         source=m3g_label,
+        source_node=node,
+        bind_positions=np.concatenate(all_pos).astype(np.float32).copy(),
+        bind_normals=np.concatenate(all_nrm).astype(np.float32).copy(),
     )
     return rm, world_mat, render_subs[0][3] if render_subs else 0
 
@@ -504,41 +616,132 @@ def load_scene(
                 light_nodes[lid] = o
                 lid += 1
 
+    # Cache fully-assembled pers characters (12 body parts + optional weapon)
+    # keyed by (bot_type, weapon_id) so we don't rebuild them for every bot.
+    def build_pers_character(bot_type: int, weapon_id: int, texture_name: str):
+        """Assemble a character mesh from pers.m3g like Bot.loadBot does.
+
+        Returns a RenderMesh whose source_node is the pers Group and whose
+        geometry is the concatenation of all 12 body parts (the game's
+        ``persWorld.find(i+1)`` for i in 0..11), each carrying its own
+        animated transform.
+        """
+        from pym3g.objects import Group as M3GGroup
+        m = get_m3g("pers.m3g")
+        if m is None:
+            return None
+        # Find the pers World and collect its Mesh children in order.
+        pers_world = None
+        for o in m.objects:
+            if isinstance(o, World):
+                pers_world = o
+                break
+        if pers_world is None:
+            return None
+        meshes = [c for c in pers_world.children if isinstance(c, Mesh)]
+        # Body parts are user ids 1..12; meshes list follows World child order.
+        body = meshes[:12]
+        all_pos = []
+        all_nrm = []
+        all_uv = []
+        render_subs = []
+        offset = 0
+        for part in body:
+            entry = _collect_one_mesh(part, _node_matrix(part), "m3g:pers.m3g", 0)
+            if entry is None:
+                continue
+            rm_part, _wmat, _layer = entry
+            # Override the material with the character texture.
+            for sm in rm_part.submeshes:
+                sm.material.texture = texture_name
+                sm.material.alpha_test = 0.0
+                sm.material.blending = 68  # REPLACE
+                sm.material.unlit = False
+            all_pos.append(rm_part.positions)
+            all_nrm.append(rm_part.normals)
+            all_uv.append(rm_part.uvs)
+            for sm in rm_part.submeshes:
+                render_subs.append(RenderSubmesh(offset + sm.start, sm.count, sm.material))
+            offset += rm_part.positions.shape[0]
+        if not all_pos:
+            return None
+        group = M3GGroup()
+        group.children = list(body)
+        for part in body:
+            part.parent = group
+        return RenderMesh(
+            positions=np.concatenate(all_pos).astype(np.float32),
+            normals=np.concatenate(all_nrm).astype(np.float32),
+            uvs=np.concatenate(all_uv).astype(np.float32),
+            submeshes=render_subs,
+            source="m3g:pers.m3g",
+            source_node=group,
+            bind_positions=np.concatenate(all_pos).astype(np.float32).copy(),
+            bind_normals=np.concatenate(all_nrm).astype(np.float32).copy(),
+        )
+
     def add_placement(category, room_idx, model_id, x, y, z, rot_y, scale,
-                      rot_x=0.0, rot_z=0.0, extra_ry=0.0, name=""):
+                      rot_x=0.0, rot_z=0.0, extra_ry=0.0, name="",
+                      anim_kind="", anim_m3g=None, anim_time_offset=0,
+                      sprite_size=(0.0, 0.0)):
         if model_id < 0 or model_id >= len(objects):
             return
         obj = objects[model_id]
         mesh_key = None
+        if obj.is_sprite:
+            # Sprite3D - rendered as a camera-facing quad. The sprite's
+            # texture is objectTextureName and the catalog entry carries the
+            # blend mode (used for alpha/additive sprites). For "sfire1.png"
+            # the game animates a horizontal 5-frame strip (256x32 -> 5
+            # 32x32 frames at 5 fps, staggered per instance).
+            tex = obj.texture_name
+            mesh_key = f"sprite:{tex}"
+            if mesh_key not in scene.meshes:
+                scene.meshes[mesh_key] = _make_sprite_mesh(tex)
+            outer = (
+                _translation(x, y, z)
+                @ _y_rotation(rot_y)
+                @ _scale(scale, scale, scale)
+            )
+            p = Placement(
+                mesh_key=mesh_key, matrix=outer, category=category,
+                object_id=model_id, room=room_idx,
+                name=name or tex, layer=63,
+                anim_kind="sprite_fire" if tex.lower() == "sfire1.png" else "",
+                anim_time_offset=(len(scene.placements) * 300) % 1000,
+                sprite_size=(1.0, 1.0),
+            )
+            p.outer_matrix = outer
+            scene.placements.append(p)
+            return
         if obj.is_bot and obj.model_name == "*":
-            # Wildcard bot entry - the character comes from pers.m3g and the
-            # texture is selected from objectTextureName.
-            m = get_m3g("pers.m3g")
-            if m is not None:
-                entries = []
-                for o in m.objects:
-                    if isinstance(o, World):
-                        entries = _collect_world_meshes(o, "m3g:pers.m3g")
-                        break
-                if entries:
-                    # Use the first body mesh (user id 1) as a stand-in; the
-                    # full character is assembled by Bot.loadBot at runtime.
-                    picked = entries[0]
-                    rm, wmat4, layer = picked
-                    mesh_key = "m3g:pers.m3g#bot"
-                    scene.meshes[mesh_key] = rm
-                    place = (
-                        _translation(x, y, z)
-                        @ _y_rotation(rot_y)
-                        @ _scale(scale, scale, scale)
-                        @ wmat4
-                    )
-                    scene.placements.append(Placement(
-                        mesh_key=mesh_key, matrix=place, category=category,
-                        object_id=model_id, room=room_idx,
-                        name=name or "bot", layer=layer,
-                    ))
-                    return
+            # Wildcard bot entry - assemble a full pers.m3g character with the
+            # catalog's texture (pbandit/pkiller/pstalker/psoldier) and a
+            # starting pose derived from objectStaticBotAnimTime.
+            tex = obj.texture_name or "pstalker.png"
+            rm = build_pers_character(obj.bot_type if hasattr(obj, "bot_type") else 0,
+                                      obj.weapon_id, tex)
+            if rm is not None:
+                mesh_key = f"m3g:pers.m3g#bot#{tex}#{obj.weapon_id}"
+                scene.meshes[mesh_key] = rm
+                outer = (
+                    _translation(x, y, z)
+                    @ _y_rotation(rot_y)
+                    @ _scale(scale, scale, scale)
+                )
+                # For groups, wmat4 is identity; each body part carries its own
+                # local transform via source_node children.
+                place = outer.copy()
+                p = Placement(
+                    mesh_key=mesh_key, matrix=place, category=category,
+                    object_id=model_id, room=room_idx,
+                    name=name or tex.split(".")[0], layer=0,
+                    anim_kind="m3g", anim_m3g=pers_m3g,
+                    anim_time_offset=obj.anim_time * 100,
+                )
+                p.outer_matrix = outer
+                scene.placements.append(p)
+                return
         elif obj.is_z1 and obj.model_name and obj.model_name != "*":
             rm = get_z1(obj.model_name, obj)
             if rm is not None:
@@ -561,17 +764,22 @@ def load_scene(
                     rm, wmat4, layer = picked
                     mesh_key = f"m3g:{obj.model_name}#{idx}"
                     scene.meshes[mesh_key] = rm
-                    place = (
+                    outer = (
                         _translation(x, y, z)
                         @ _y_rotation(rot_y + extra_ry)
                         @ _scale(scale, scale, scale)
-                        @ wmat4
                     )
-                    scene.placements.append(Placement(
+                    place = outer @ wmat4
+                    p = Placement(
                         mesh_key=mesh_key, matrix=place, category=category,
                         object_id=model_id, room=room_idx,
                         name=name or obj.model_name, layer=layer,
-                    ))
+                    )
+                    if getattr(rm.source_node, "animation_tracks", None):
+                        p.anim_kind = "m3g"
+                        p.anim_m3g = m
+                    p.outer_matrix = outer
+                    scene.placements.append(p)
                     return
         if mesh_key is None:
             return
@@ -631,15 +839,26 @@ def load_scene(
                 add_placement("activable", room_idx, a.model_id,
                               a.x, a.y, a.z, a.rot_y, 1.0,
                               a.rot_x, a.rot_z)
-        if include_bots:
-            for b in room.bots:
-                model_id = _bot_model_id(objects, b.bot_type)
-                if model_id is not None:
-                    add_placement(
-                        "bot", room_idx, model_id,
-                        b.x0, b.y, b.z0, b.rot_y, 1.0,
-                        name=f"bot_type_{b.bot_type}",
-                    )
+            if include_bots:
+                for b in room.bots:
+                    tex = {
+                        0: "pbandit.png", 1: "pbandit.png", 2: "pbandit.png",
+                        3: "pbandit.png", 4: "pkiller.png", 5: "pkiller.png",
+                        6: "pkiller.png", 7: "pstalker.png", 8: "pstalker.png",
+                        9: "pstalker.png", 10: "psoldier.png",
+                        11: "psoldier.png", 12: "psoldier.png",
+                    }.get(b.bot_type, "pstalker.png")
+                    model_id = _bot_model_id(objects, b.bot_type)
+                    if model_id is not None:
+                        # Override the catalog texture with the bot-type texture.
+                        orig_tex = objects[model_id].texture_name
+                        objects[model_id].texture_name = tex
+                        add_placement(
+                            "bot", room_idx, model_id,
+                            b.x0, b.y, b.z0, b.rot_y, 1.0,
+                            name=f"bot_type_{b.bot_type}",
+                        )
+                        objects[model_id].texture_name = orig_tex
             if include_lights:
                 for lt in room.lights:
                     obj = objects[lt.light_id] if lt.light_id < len(objects) else None
